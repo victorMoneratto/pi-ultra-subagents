@@ -1,0 +1,82 @@
+{
+  "name": "pi-ultra-subagents",
+  "version": "0.1.0",
+  "description": "Pi sub-agent extension with isolated child sessions, fork-current context, interactive agent chats, bundled agents, and structured result merging.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Liang Xiao",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "pi-extension",
+    "subagent",
+    "subagents",
+    "agents",
+    "delegation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liangxiao777/pi-ultra-subagents.git"
+  },
+  "homepage": "https://github.com/liangxiao777/pi-ultra-subagents#readme",
+  "bugs": {
+    "url": "https://github.com/liangxiao777/pi-ultra-subagents/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "README.md",
+    "LICENSE",
+    "package.json",
+    "extensions/subagent/",
+    "agents/"
+  ],
+  "scripts": {
+    "check": "tsc --noEmit",
+    "pack:dry-run": "npm pack --dry-run",
+    "publish:dry-run": "npm publish --dry-run --access public"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/subagent"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-agent-core": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^0.79.1",
+    "@earendil-works/pi-ai": "^0.79.1",
+    "@earendil-works/pi-coding-agent": "^0.79.1",
+    "@earendil-works/pi-tui": "^0.79.1",
+    "@types/node": "^24.12.4",
+    "typebox": "^1.1.38",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
