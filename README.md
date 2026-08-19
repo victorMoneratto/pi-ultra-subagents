@@ -7,7 +7,7 @@ It adds a `subagent` tool plus interactive `$agent` sessions so Pi can delegate 
 ## Features
 
 - Isolated sub-agent execution in temporary child Pi processes.
-- `fresh` and `fork-current` context modes.
+- `fresh`, `fork-current`, and experimental `fork-cache` context modes.
 - Single, parallel, and chained delegation through the `subagent` tool.
 - Interactive `$agent` chat sessions in the TUI.
 - `$agent` autocomplete for available sub-agents.
@@ -88,6 +88,12 @@ Fork current context into a child runtime:
 Use subagent with agent "reviewer", task "review the current changes", and contextMode "fork-current".
 ```
 
+Request cache-oriented forking with fail-closed preflight:
+
+```text
+Use subagent with agent "reviewer", task "review the current changes", contextMode "fork-cache", and cacheForkFallback "error".
+```
+
 Parallel delegation:
 
 ```text
@@ -129,21 +135,27 @@ Optional tool parameters:
 |---|---|---|---|
 | `agentScope` | `user`, `project`, `both` | `user` | Which agent sources to use. `user` includes package agents plus `~/.pi/agent/agents`; `project` uses project agents only; `both` uses all. |
 | `confirmProjectAgents` | boolean | `true` | Prompt before running project-local agents. |
-| `contextMode` | `fresh`, `fork-current` | `fresh` | `fresh` starts an isolated child session. `fork-current` copies the current session prefix into the child runtime. |
+| `contextMode` | `fresh`, `fork-current`, `fork-cache` | `fresh` | Selects an isolated, history-forked, or cache-oriented child session. |
+| `cacheForkFallback` | `error`, `fresh`, `fork-current` | `error` | Explicit behavior when `fork-cache` preflight fails. |
 | `mergeMode` | `result-only`, `full-transcript`, `none` | `result-only` | Controls what is returned to the parent model. |
-| `requireStructuredResult` | boolean | `false` | Treat missing `subagent_finish` as an error instead of accepting an unstructured fallback. |
+| `requireStructuredResult` | boolean | `false` | Treat missing `subagent_finish` as an error. `fork-cache` normally returns plain text, so leave this false for cache-mode runs. |
 | `cwd` | string | current cwd | Working directory for single mode. Each `tasks[]` or `chain[]` item can also set `cwd`. |
 
 ### Context modes
 
 - `fresh`: create a temporary empty child session.
-- `fork-current`: copy the current session's stable prefix byte-for-byte, then append child-only sub-agent runtime instructions and the delegated task.
+- `fork-current`: copy the current session's stable prefix byte-for-byte, then append specialized child runtime instructions and the delegated task.
+- `fork-cache` (experimental): copy the same stable prefix, preserve the parent model, thinking level, working directory, ordered active tools, and safe resource-selection flags, and append only the selected role and task. It does not register `subagent_finish`; plain text is the expected completion.
+
+`fork-cache` fails before spawning on known incompatibilities by default. Set `cacheForkFallback` to opt into `fresh` or `fork-current`; results report requested and actual modes. Direct `--system-prompt` and `--append-system-prompt` CLI state is rejected because replaying prompt text would violate the no-plaintext-persistence rule.
+
+Compatibility is explicitly **unverified best effort**, not a cache-hit guarantee. Pi extension hooks do not provide a documented provider-independent pre-send cancellation mechanism, and provider adapters or later extension hooks may still transform the request. Results include compatibility diagnostics and a one-way parent prefix/runtime fingerprint; they never include prompt or context-file contents.
 
 If the current parent session is ephemeral or cannot be copied, `fork-current` falls back to `fresh`. The TUI displays the actual mode used: `fork-current / inherited` or `fresh / isolated`.
 
 ### Result merging
 
-Sub-agents are instructed to finish by calling `subagent_finish`, which captures:
+In `fresh` and `fork-current`, sub-agents finish by calling `subagent_finish`, which captures:
 
 - `status`
 - `summary`
@@ -158,6 +170,8 @@ Sub-agents are instructed to finish by calling `subagent_finish`, which captures
 - `result-only`: compact structured result rendered from `subagent_finish`.
 - `full-transcript`: full child output.
 - `none`: only report that the sub-agent completed.
+
+`fork-cache` bypasses structured-result rendering and returns the child's plain text with cache compatibility metadata. This avoids injecting a cache-mode-only completion tool or a misleading missing-`subagent_finish` warning.
 
 ### Browse agents
 

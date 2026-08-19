@@ -1,7 +1,7 @@
 {
   "name": "pi-ultra-subagents",
   "version": "0.1.0",
-  "description": "Pi sub-agent extension with isolated child sessions, fork-current context, interactive agent chats, bundled agents, and structured result merging.",
+  "description": "Pi sub-agent extension with isolated child sessions, cache-oriented context forking, interactive agent chats, bundled agents, and structured result merging.",
   "type": "module",
   "license": "MIT",
   "author": "Liang Xiao",
@@ -35,6 +35,7 @@
   ],
   "scripts": {
     "check": "tsc --noEmit",
+    "test": "npm run check && node --test tests/*.test.mjs",
     "pack:dry-run": "npm pack --dry-run",
     "publish:dry-run": "npm publish --dry-run --access public"
   },

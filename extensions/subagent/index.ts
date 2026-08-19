@@ -13,6 +13,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -27,6 +28,94 @@ import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.js";
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
 const COLLAPSED_ITEM_COUNT = 10;
+const CACHE_ABORT_HOOK_STATUS = "unverified: Pi does not document deterministic cancellation from extension hooks";
+
+function canonicalize(value: unknown): unknown {
+	if (value === undefined) return null;
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map(canonicalize);
+	return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort().map((key) => [key, canonicalize((value as Record<string, unknown>)[key])]));
+}
+
+function fingerprint(value: unknown): string {
+	return createHash("sha256").update(JSON.stringify(canonicalize(value))).digest("hex");
+}
+
+function modelIdentity(model: any): { provider: string; model: string } {
+	return { provider: typeof model?.provider === "string" ? model.provider : "", model: typeof model?.id === "string" ? model.id : "" };
+}
+
+function captureParentRuntime(pi: ExtensionAPI, ctx: any): ParentRuntimeContract {
+	const identity = modelIdentity(ctx.model);
+	const activeTools = pi.getActiveTools();
+	const allTools = pi.getAllTools();
+	const toolFingerprints: Record<string, string> = {};
+	for (const tool of allTools) {
+		if (activeTools.includes(tool.name)) toolFingerprints[tool.name] = fingerprint(tool);
+	}
+	const systemOptions = typeof ctx.getSystemPromptOptions === "function" ? ctx.getSystemPromptOptions() : {};
+	const systemPrompt = typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : "";
+	// Persist only safe resource selectors. Prompt text is hashed above and never copied to disk.
+	const replayArgs: string[] = [];
+	const unsupportedCliOptions: string[] = [];
+	const valueOptions = new Set(["-e", "--extension", "--skill", "--prompt-template", "--tools", "-t", "--exclude-tools", "-xt"]);
+	const equalsValueOptions = ["--extension", "--skill", "--prompt-template", "--tools", "--exclude-tools"];
+	const flagOptions = new Set(["--no-extensions", "--no-skills", "--no-prompt-templates"]);
+	for (let i = 0; i < process.argv.length; i++) {
+		const arg = process.argv[i];
+		if (arg === "--system-prompt" || arg === "--append-system-prompt") {
+			unsupportedCliOptions.push(arg);
+			i++;
+			continue;
+		}
+		if (arg.startsWith("--system-prompt=") || arg.startsWith("--append-system-prompt=")) {
+			unsupportedCliOptions.push(arg.slice(0, arg.indexOf("=")));
+			continue;
+		}
+		if (equalsValueOptions.some((name) => arg.startsWith(`${name}=`))) {
+			replayArgs.push(arg);
+			continue;
+		}
+		if (flagOptions.has(arg)) replayArgs.push(arg);
+		else if (valueOptions.has(arg)) {
+			const value = process.argv[i + 1];
+			if (value !== undefined) {
+				replayArgs.push(arg, value);
+				i++;
+			}
+		}
+	}
+	const contract = {
+		provider: identity.provider,
+		model: identity.model,
+		thinkingLevel: typeof ctx.thinkingLevel === "string" ? ctx.thinkingLevel : "",
+		cwd: typeof ctx.cwd === "string" ? path.resolve(ctx.cwd) : process.cwd(),
+		activeTools,
+		toolFingerprints,
+		systemPromptFingerprint: fingerprint(systemPrompt),
+		systemOptionsFingerprint: fingerprint(systemOptions),
+		cliStateFingerprint: fingerprint({ replayArgs, unsupportedCliOptions }),
+		replayArgs,
+		unsupportedCliOptions,
+	};
+	return { ...contract, prefixFingerprint: fingerprint(contract) };
+}
+
+function cacheCompatibilityReasons(parent: ParentRuntimeContract | undefined, requestedCwd: string | undefined, activeCwd: string): string[] {
+	const reasons: string[] = [];
+	if (!parent) reasons.push("parent-runtime-contract");
+	if (requestedCwd && path.resolve(requestedCwd) !== path.resolve(activeCwd)) reasons.push("cwd");
+	if (parent && path.resolve(activeCwd) !== path.resolve(parent.cwd)) reasons.push("cwd");
+	if (parent && (!parent.provider || !parent.model)) reasons.push("model-identity");
+	if (parent && !parent.thinkingLevel) reasons.push("thinking-level");
+	if (parent && parent.activeTools.some((name) => !parent.toolFingerprints[name])) reasons.push("tool-schema");
+	if (parent && parent.unsupportedCliOptions.length > 0) reasons.push(...parent.unsupportedCliOptions.map((name) => `unsupported-cli:${name}`));
+	return [...new Set(reasons)];
+}
+
+function formatCacheDiagnostic(reasons: string[]): string {
+	return `cache_fork_unavailable: incompatible ${reasons.length > 0 ? reasons.join(", ") : "runtime contract"}`;
+}
 
 function formatTokens(count: number): string {
 	if (count < 1000) return count.toString();
@@ -139,7 +228,9 @@ interface UsageStats {
 	turns: number;
 }
 
-type SubagentContextMode = "fresh" | "fork-current";
+type SubagentContextMode = "fresh" | "fork-current" | "fork-cache";
+type CacheForkFallback = "error" | "fresh" | "fork-current";
+type CacheCompatibility = "incompatible" | "unverified";
 type SubagentMergeMode = "result-only" | "full-transcript" | "none";
 type SubagentStatus = "success" | "blocked" | "failed" | "unstructured";
 
@@ -155,6 +246,21 @@ interface SubagentStructuredResult {
 	rawFinalText?: string;
 }
 
+interface ParentRuntimeContract {
+	provider: string;
+	model: string;
+	thinkingLevel: string;
+	cwd: string;
+	activeTools: string[];
+	toolFingerprints: Record<string, string>;
+	systemPromptFingerprint: string;
+	systemOptionsFingerprint: string;
+	cliStateFingerprint: string;
+	replayArgs: string[];
+	unsupportedCliOptions: string[];
+	prefixFingerprint: string;
+}
+
 interface SingleResult {
 	agent: string;
 	agentSource: AgentConfig["source"] | "unknown";
@@ -168,6 +274,11 @@ interface SingleResult {
 	errorMessage?: string;
 	step?: number;
 	contextMode?: SubagentContextMode;
+	requestedContextMode?: SubagentContextMode;
+	actualContextMode?: SubagentContextMode;
+	cacheCompatibility?: CacheCompatibility;
+	cacheCompatibilityReasons?: string[];
+	parentPrefixFingerprint?: string;
 	mergeMode?: SubagentMergeMode;
 	subagentResult?: SubagentStructuredResult;
 }
@@ -178,14 +289,25 @@ interface SubagentDetails {
 	projectAgentsDir: string | null;
 	results: SingleResult[];
 	contextMode?: SubagentContextMode;
+	requestedContextMode?: SubagentContextMode;
+	actualContextMode?: SubagentContextMode;
+	cacheCompatibility?: CacheCompatibility;
+	cacheCompatibilityReasons?: string[];
+	parentPrefixFingerprint?: string;
 	mergeMode?: SubagentMergeMode;
 }
 
 interface RunSingleAgentOptions {
 	inheritSessionFile?: string;
 	contextMode?: SubagentContextMode;
+	requestedContextMode?: SubagentContextMode;
 	mergeMode?: SubagentMergeMode;
 	requireStructuredResult?: boolean;
+	parentRuntime?: ParentRuntimeContract;
+	cacheCompatibility?: CacheCompatibility;
+	cacheCompatibilityReasons?: string[];
+	parentPrefixFingerprint?: string;
+	preflightError?: string;
 }
 
 function getFinalOutput(messages: Message[]): string {
@@ -253,6 +375,16 @@ function getResultOutput(result: SingleResult): string {
 function ensureSubagentResult(result: SingleResult): SubagentStructuredResult {
 	if (result.subagentResult) return result.subagentResult;
 	const rawFinalText = getResultOutput(result);
+	const plainFinalText = getFinalOutput(result.messages);
+	if (result.contextMode === "fork-cache" && result.exitCode === 0 && plainFinalText.trim()) {
+		return {
+			status: "success",
+			summary: plainFinalText,
+			findings: [], files: [], changes: [], nextActions: [], openQuestions: [],
+			structured: false,
+			rawFinalText: plainFinalText,
+		};
+	}
 	const failedBeforeFinish = result.exitCode !== 0 || result.stopReason === "error" || Boolean(result.errorMessage);
 	return {
 		status: failedBeforeFinish ? "failed" : "unstructured",
@@ -329,8 +461,18 @@ async function readSubagentFinishResultFromSession(sessionFile: string | undefin
 
 function formatMergedOutput(result: SingleResult, mergeMode: SubagentMergeMode): string {
 	if (mergeMode === "none") return `Sub-agent ${result.agent} completed. Result merge disabled.`;
-	if (mergeMode === "full-transcript") return getResultOutput(result);
-	return renderSubagentStructuredResult(result);
+	const plainOutput = result.contextMode === "fork-cache" || mergeMode === "full-transcript";
+	const body = plainOutput ? getResultOutput(result) : renderSubagentStructuredResult(result);
+	if (result.requestedContextMode === "fork-cache" || result.contextMode === "fork-cache") {
+		const reasons = [...new Set(result.cacheCompatibilityReasons ?? [])];
+		return [
+			`[fork-cache: ${result.cacheCompatibility ?? "unverified"}; requested=${result.requestedContextMode ?? "fork-cache"}; actual=${result.actualContextMode ?? result.contextMode}]`,
+			...(reasons.length > 0 ? [`[cache diagnostics: ${reasons.join(", ")}]`] : []),
+			...(result.parentPrefixFingerprint ? [`[parent prefix fingerprint: ${result.parentPrefixFingerprint}]`] : []),
+			body,
+		].join("\n");
+	}
+	return body;
 }
 
 type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
@@ -372,6 +514,7 @@ async function writeSubagentRuntimeExtension(args: {
 	agent: AgentConfig;
 	task: string;
 	contextMode: SubagentContextMode;
+	parentRuntime?: ParentRuntimeContract;
 }): Promise<{ dir: string; extensionPath: string }> {
 	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-runtime-"));
 	const configPath = path.join(tmpDir, "config.json");
@@ -385,6 +528,7 @@ async function writeSubagentRuntimeExtension(args: {
 				task: args.task,
 				contextMode: args.contextMode,
 				tools: args.agent.tools,
+				parentRuntime: args.parentRuntime ? { activeTools: args.parentRuntime.activeTools } : undefined,
 			},
 			null,
 			2,
@@ -401,6 +545,7 @@ async function writeSubagentRuntimeExtension(args: {
 			`const config = JSON.parse(fs.readFileSync(${JSON.stringify(configPath)}, "utf-8"));`,
 			`export default function (pi: ExtensionAPI) {`,
 			`  let injected = false;`,
+			`  if (config.contextMode !== "fork-cache") {`,
 			`  pi.registerTool({`,
 			`    name: "subagent_finish",`,
 			`    label: "Finish Sub-agent",`,
@@ -424,7 +569,13 @@ async function writeSubagentRuntimeExtension(args: {
 			`      };`,
 			`    },`,
 			`  });`,
+			`  }`,
 			`  const activateFinishTool = () => {`,
+			`    if (config.contextMode === "fork-cache") {`,
+			`      const expected = config.parentRuntime?.activeTools;`,
+			`      if (Array.isArray(expected)) pi.setActiveTools(expected);`,
+			`      return;`,
+			`    }`,
 			`    const activeBefore = pi.getActiveTools();`,
 			`    const requestedTools = Array.isArray(config.tools) ? config.tools.filter((tool: unknown): tool is string => typeof tool === "string" && tool.length > 0) : [];`,
 			`    const nextTools = Array.from(new Set([...(requestedTools.length > 0 ? requestedTools : activeBefore), "subagent_finish"]));`,
@@ -439,10 +590,15 @@ async function writeSubagentRuntimeExtension(args: {
 			`      message: {`,
 			`        customType: "subagent-runtime-context",`,
 			`        display: false,`,
-			`        content: [`,
-			`          "[SUB-AGENT MODE]",`,
+			`        content: config.contextMode === "fork-cache" ? [`,
+			`          "[SUB-AGENT CACHE MODE]",`,
 			`          "You are running as sub-agent: " + config.agentName + ".",`,
-			`          "The inherited conversation context, if any, appears before this hidden child-only runtime message.",`,
+			`          "The inherited conversation context appears before this hidden child-only runtime message.",`,
+			`          "Sub-agent working instructions:",`,
+			`          config.systemPrompt || "You are a specialized sub-agent.",`,
+			`          "Assigned task:",`,
+			`          config.task || "(empty)",`,
+			`        ] : [`,
 			`          "",`,
 			`          "Sub-agent working instructions:",`,
 			`          config.systemPrompt || "You are a specialized sub-agent.",`,
@@ -611,10 +767,15 @@ async function runSingleAgent(
 		};
 	}
 
+	const actualContextMode = options.contextMode ?? "fresh";
 	const args: string[] = options.inheritSessionFile
 		? ["--mode", "rpc", "--session", options.inheritSessionFile]
 		: ["--mode", "rpc", "--no-session"];
-	if (agent.model) args.push("--model", agent.model);
+	if (actualContextMode === "fork-cache" && options.parentRuntime) {
+		args.push("--model", `${options.parentRuntime.provider}/${options.parentRuntime.model}`);
+		if (options.parentRuntime.thinkingLevel) args.push("--thinking", options.parentRuntime.thinkingLevel);
+		args.push(...options.parentRuntime.replayArgs);
+	} else if (agent.model) args.push("--model", agent.model);
 
 	let runtimeExtension: { dir: string; extensionPath: string } | undefined;
 
@@ -626,9 +787,14 @@ async function runSingleAgent(
 		messages: [],
 		stderr: "",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-		model: agent.model,
+		model: actualContextMode === "fork-cache" ? options.parentRuntime?.model : agent.model,
 		step,
-		contextMode: options.contextMode,
+		contextMode: actualContextMode,
+		requestedContextMode: options.requestedContextMode ?? actualContextMode,
+		actualContextMode,
+		cacheCompatibility: options.cacheCompatibility ?? (actualContextMode === "fork-cache" ? "unverified" : undefined),
+		cacheCompatibilityReasons: options.cacheCompatibilityReasons,
+		parentPrefixFingerprint: options.parentPrefixFingerprint,
 		mergeMode: options.mergeMode,
 	};
 
@@ -642,12 +808,21 @@ async function runSingleAgent(
 	};
 
 	try {
-		runtimeExtension = await writeSubagentRuntimeExtension({ agent, task, contextMode: options.contextMode ?? "fresh" });
+		if (options.preflightError) {
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "error";
+			currentResult.errorMessage = options.preflightError;
+			return currentResult;
+		}
+		runtimeExtension = await writeSubagentRuntimeExtension({
+			agent,
+			task,
+			contextMode: actualContextMode,
+			parentRuntime: options.parentRuntime,
+		});
 		args.push("-e", runtimeExtension.extensionPath);
-		// Tool selection is owned by the child runtime extension. It registers
-		// subagent_finish, then activates agent.tools + subagent_finish during
-		// session_start/before_agent_start. This keeps tool allocation in the same
-		// layer as dynamic tool registration.
+		// Specialized children own their finish tool and configured allowlist. Cache children
+		// deliberately register neither: they restore the parent's ordered tool set instead.
 
 		let wasAborted = false;
 
@@ -720,7 +895,9 @@ async function runSingleAgent(
 				if (event.type === "response" && event.command === "prompt") {
 					promptAccepted = Boolean(event.success);
 					if (!event.success) {
-						currentResult.errorMessage = event.error || event.message || "Subagent prompt was rejected";
+						currentResult.errorMessage = actualContextMode === "fork-cache"
+							? "cache_fork_unavailable: child prompt was rejected"
+							: event.error || event.message || "Subagent prompt was rejected";
 						stopProcSoon();
 						finish(1);
 					}
@@ -806,14 +983,22 @@ async function runSingleAgent(
 			writeRpcLine(proc.stdin as RpcWritable, {
 				id: promptId,
 				type: "prompt",
-				message: `Run the delegated sub-agent task. Follow the hidden sub-agent runtime instructions. Do not produce a final plain-text answer; call subagent_finish when complete.`,
+				message: actualContextMode === "fork-cache"
+					? "Run the delegated sub-agent task. Return a plain-text completion."
+					: "Run the delegated sub-agent task. Follow the hidden sub-agent runtime instructions. Do not produce a final plain-text answer; call subagent_finish when complete.",
 			});
 		});
 
 		currentResult.exitCode = exitCode;
 		currentResult.subagentResult ??= getSubagentFinishResult(currentResult.messages);
-		currentResult.subagentResult ??= await readSubagentFinishResultFromSession(options.inheritSessionFile);
+		if (actualContextMode !== "fork-cache") {
+			currentResult.subagentResult ??= await readSubagentFinishResultFromSession(options.inheritSessionFile);
+		}
 		if (!currentResult.subagentResult) currentResult.subagentResult = ensureSubagentResult(currentResult);
+		if (actualContextMode === "fork-cache" && currentResult.exitCode === 0) {
+			currentResult.cacheCompatibility ??= "unverified";
+			currentResult.cacheCompatibilityReasons = [...new Set([...(currentResult.cacheCompatibilityReasons ?? []), CACHE_ABORT_HOOK_STATUS])];
+		}
 		if ((options.requireStructuredResult ?? false) && exitCode === 0 && !currentResult.subagentResult.structured) {
 			currentResult.stopReason = currentResult.stopReason ?? "error";
 			currentResult.errorMessage ??= "Sub-agent finished without calling subagent_finish.";
@@ -848,9 +1033,14 @@ const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
 	default: "user",
 });
 
-const ContextModeSchema = StringEnum(["fresh", "fork-current"] as const, {
-	description: 'Sub-agent context mode. "fork-current" copies the current session byte-for-byte and appends child-only turns.',
+const ContextModeSchema = StringEnum(["fresh", "fork-current", "fork-cache"] as const, {
+	description: 'Sub-agent context mode. "fork-current" is a specialized history fork; "fork-cache" is a fail-closed, unverified-best-effort provider-prefix fork.',
 	default: "fresh",
+});
+
+const CacheForkFallbackSchema = StringEnum(["error", "fresh", "fork-current"] as const, {
+	description: 'Explicit fallback when fork-cache compatibility cannot be established. Default: "error".',
+	default: "error",
 });
 
 const MergeModeSchema = StringEnum(["result-only", "full-transcript", "none"] as const, {
@@ -869,6 +1059,7 @@ const SubagentParams = Type.Object({
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 	contextMode: Type.Optional(ContextModeSchema),
+	cacheForkFallback: Type.Optional(CacheForkFallbackSchema),
 	mergeMode: Type.Optional(MergeModeSchema),
 	requireStructuredResult: Type.Optional(
 		Type.Boolean({ description: "Treat missing subagent_finish as an error instead of an unstructured typed result. Default: false.", default: false }),
@@ -946,7 +1137,7 @@ async function copyCurrentSessionForSubagent(ctx: any, currentToolCallId?: strin
 	// Prompt-cache safety requirement: preserve the inherited durable prefix byte-for-byte.
 	// If the parent tool call is still in-flight, fork from the previous complete entry.
 	const source = await fs.promises.readFile(sessionFile);
-	await fs.promises.writeFile(session.filePath, stableSessionPrefixForFork(source, currentToolCallId));
+	await fs.promises.writeFile(session.filePath, stableSessionPrefixForFork(source, currentToolCallId), { mode: 0o600 });
 	return session;
 }
 
@@ -961,6 +1152,68 @@ async function createSubagentSessionRuntime(
 	}
 	const fresh = await createTempSubagentSession();
 	return { ...fresh, contextMode: "fresh" };
+}
+
+interface PreparedSubagentSession {
+	session: { dir: string; filePath: string };
+	requestedContextMode: SubagentContextMode;
+	actualContextMode: SubagentContextMode;
+	cacheCompatibility?: CacheCompatibility;
+	cacheCompatibilityReasons?: string[];
+	parentPrefixFingerprint?: string;
+	preflightError?: string;
+}
+
+async function prepareSubagentSession(
+	ctx: any,
+	requestedMode: SubagentContextMode,
+	requestedCwd: string | undefined,
+	fallback: CacheForkFallback,
+	parentRuntime: ParentRuntimeContract | undefined,
+	currentToolCallId?: string,
+): Promise<PreparedSubagentSession> {
+	if (requestedMode !== "fork-cache") {
+		const runtime = await createSubagentSessionRuntime(ctx, requestedMode, currentToolCallId);
+		return { session: runtime, requestedContextMode: requestedMode, actualContextMode: runtime.contextMode };
+	}
+
+	const reasons = cacheCompatibilityReasons(parentRuntime, requestedCwd, ctx.cwd);
+	const copied = reasons.length === 0 ? await copyCurrentSessionForSubagent(ctx, currentToolCallId) : undefined;
+	if (!copied) reasons.push("session-prefix");
+	const uniqueReasons = [...new Set(reasons)];
+	if (uniqueReasons.length === 0 && copied && parentRuntime) {
+		const sessionPrefix = await fs.promises.readFile(copied.filePath);
+		const sessionPrefixFingerprint = createHash("sha256").update(sessionPrefix).digest("hex");
+		const combinedPrefixFingerprint = fingerprint({ runtime: parentRuntime.prefixFingerprint, session: sessionPrefixFingerprint });
+		return {
+			session: copied,
+			requestedContextMode: requestedMode,
+			actualContextMode: requestedMode,
+			cacheCompatibility: "unverified",
+			cacheCompatibilityReasons: [CACHE_ABORT_HOOK_STATUS],
+			parentPrefixFingerprint: combinedPrefixFingerprint,
+		};
+	}
+
+	if (fallback === "error") {
+		return {
+			session: await createTempSubagentSession(),
+			requestedContextMode: requestedMode,
+			actualContextMode: requestedMode,
+			cacheCompatibility: "incompatible",
+			cacheCompatibilityReasons: uniqueReasons,
+			preflightError: formatCacheDiagnostic(uniqueReasons),
+		};
+	}
+
+	const fallbackRuntime = await createSubagentSessionRuntime(ctx, fallback, currentToolCallId);
+	return {
+		session: fallbackRuntime,
+		requestedContextMode: requestedMode,
+		actualContextMode: fallbackRuntime.contextMode,
+		cacheCompatibility: "incompatible",
+		cacheCompatibilityReasons: uniqueReasons,
+	};
 }
 
 function cleanupTempSubagentSession(session: { dir: string; filePath: string } | undefined): void {
@@ -1636,22 +1889,38 @@ export default function (pi: ExtensionAPI) {
 			if (!ok) return { action: "handled" };
 		}
 
-		const requestedContextMode: SubagentContextMode = ctx.hasUI && (await ctx.ui.confirm(
-			"Sub-agent context",
-			"Inherit the current conversation context?\n\nYes: fork the current session byte-for-byte and append sub-agent turns at the tail.\nNo: start with a fresh isolated sub-agent context.",
-		))
-			? "fork-current"
-			: "fresh";
-		const subagentSession = await createSubagentSessionRuntime(ctx, requestedContextMode);
-		const inheritedContext = subagentSession.contextMode === "fork-current";
+		let requestedContextMode: SubagentContextMode = "fresh";
+		if (ctx.hasUI) {
+			const selected = await ctx.ui.select("Sub-agent context", [
+				"Fresh isolated session",
+				"Fork current session",
+				"Fork cache (fail closed)",
+			]);
+			requestedContextMode = selected === "Fork cache (fail closed)" ? "fork-cache" : selected === "Fork current session" ? "fork-current" : "fresh";
+		}
+		let fallback: CacheForkFallback = "error";
+		if (requestedContextMode === "fork-cache" && ctx.hasUI) {
+			const selected = await ctx.ui.select("Cache compatibility fallback", ["Fail with diagnostics", "Start fresh", "Fork current"]);
+			fallback = selected === "Start fresh" ? "fresh" : selected === "Fork current" ? "fork-current" : "error";
+		}
+		const parentRuntime = requestedContextMode === "fork-cache" ? captureParentRuntime(pi, ctx) : undefined;
+		const preparedSession = await prepareSubagentSession(ctx, requestedContextMode, undefined, fallback, parentRuntime);
+		const subagentSession = preparedSession.session;
+		const inheritedContext = preparedSession.actualContextMode !== "fresh";
 		if (requestedContextMode === "fork-current" && !inheritedContext) {
 			ctx.ui.notify("Current session is ephemeral; starting sub-agent without inherited context.", "warning");
 		}
 		const childRunBaseOptions = {
 			inheritSessionFile: subagentSession.filePath,
-			contextMode: subagentSession.contextMode,
+			contextMode: preparedSession.actualContextMode,
+			requestedContextMode,
 			mergeMode: "result-only" as SubagentMergeMode,
 			requireStructuredResult: false,
+			parentRuntime,
+			cacheCompatibility: preparedSession.cacheCompatibility,
+			cacheCompatibilityReasons: preparedSession.cacheCompatibilityReasons,
+			parentPrefixFingerprint: preparedSession.parentPrefixFingerprint,
+			preflightError: preparedSession.preflightError,
 		};
 
 		let finalTranscript: ChatTranscriptItem[] = [];
@@ -1664,7 +1933,11 @@ export default function (pi: ExtensionAPI) {
 					agentScope: "both",
 					projectAgentsDir: discovery.projectAgentsDir,
 					results,
-					contextMode: subagentSession.contextMode,
+					contextMode: preparedSession.actualContextMode,
+					requestedContextMode: preparedSession.requestedContextMode,
+					actualContextMode: preparedSession.actualContextMode,
+					cacheCompatibility: preparedSession.cacheCompatibility,
+					cacheCompatibilityReasons: preparedSession.cacheCompatibilityReasons,
 					mergeMode: "result-only",
 				});
 				const result = await runSingleAgent(
@@ -1698,7 +1971,11 @@ export default function (pi: ExtensionAPI) {
 							agentScope: "both",
 							projectAgentsDir: discovery.projectAgentsDir,
 							results,
-							contextMode: subagentSession.contextMode,
+							contextMode: preparedSession.actualContextMode,
+							requestedContextMode: preparedSession.requestedContextMode,
+							actualContextMode: preparedSession.actualContextMode,
+							cacheCompatibility: preparedSession.cacheCompatibility,
+							cacheCompatibilityReasons: preparedSession.cacheCompatibilityReasons,
 							mergeMode: "result-only",
 						});
 
@@ -1796,7 +2073,12 @@ export default function (pi: ExtensionAPI) {
 						errorMessage: lastResult?.errorMessage,
 						model: lastResult?.model,
 						usage: lastResult?.usage,
-						contextMode: subagentSession.contextMode,
+						contextMode: preparedSession.actualContextMode,
+						requestedContextMode: preparedSession.requestedContextMode,
+						actualContextMode: preparedSession.actualContextMode,
+						cacheCompatibility: preparedSession.cacheCompatibility,
+						cacheCompatibilityReasons: preparedSession.cacheCompatibilityReasons,
+						parentPrefixFingerprint: preparedSession.parentPrefixFingerprint,
 						mergeMode: saveMode === "Save full transcript" ? "full-transcript" : "result-only",
 						subagentResult: lastResult?.subagentResult,
 					},
@@ -1866,7 +2148,7 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Delegate tasks to specialized subagents with temporary child sessions.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
-			'contextMode "fork-current" copies the current session byte-for-byte and appends child-only mode/task turns for prompt-cache safety.',
+			'contextMode "fork-current" copies the current session byte-for-byte; "fork-cache" preserves parent model/thinking/cwd/tools and fails closed on known mismatches.',
 			'Default agent scope is "user" (from ~/.pi/agent/agents).',
 			'To enable project-local agents in .pi/agents, set agentScope: "both" (or "project").',
 		].join(" "),
@@ -1877,6 +2159,8 @@ export default function (pi: ExtensionAPI) {
 			const contextMode: SubagentContextMode = params.contextMode ?? "fresh";
 			const mergeMode: SubagentMergeMode = params.mergeMode ?? "result-only";
 			const requireStructuredResult = params.requireStructuredResult ?? false;
+			const cacheForkFallback: CacheForkFallback = params.cacheForkFallback ?? "error";
+			const parentRuntime = contextMode === "fork-cache" ? captureParentRuntime(pi, ctx) : undefined;
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
 			const confirmProjectAgents = params.confirmProjectAgents ?? true;
@@ -1894,6 +2178,11 @@ export default function (pi: ExtensionAPI) {
 					projectAgentsDir: discovery.projectAgentsDir,
 					results,
 					contextMode: results.find((result) => result.contextMode)?.contextMode ?? contextMode,
+					requestedContextMode: results.find((result) => result.requestedContextMode)?.requestedContextMode ?? contextMode,
+					actualContextMode: results.find((result) => result.actualContextMode)?.actualContextMode ?? contextMode,
+					cacheCompatibility: results.find((result) => result.cacheCompatibility)?.cacheCompatibility,
+					cacheCompatibilityReasons: results.find((result) => result.cacheCompatibilityReasons)?.cacheCompatibilityReasons,
+					parentPrefixFingerprint: results.find((result) => result.parentPrefixFingerprint)?.parentPrefixFingerprint,
 					mergeMode: results.find((result) => result.mergeMode)?.mergeMode ?? mergeMode,
 				});
 
@@ -1943,7 +2232,7 @@ export default function (pi: ExtensionAPI) {
 				update: OnUpdateCallback | undefined,
 				mode: "single" | "parallel" | "chain",
 			): Promise<SingleResult> => {
-				const runtime = await createSubagentSessionRuntime(ctx, contextMode, toolCallId);
+				const prepared = await prepareSubagentSession(ctx, contextMode, cwd, cacheForkFallback, parentRuntime, toolCallId);
 				try {
 					return await runSingleAgent(
 						ctx.cwd,
@@ -1957,14 +2246,20 @@ export default function (pi: ExtensionAPI) {
 						makeDetails(mode),
 						ctx,
 						{
-							inheritSessionFile: runtime.filePath,
-							contextMode: runtime.contextMode,
+							inheritSessionFile: prepared.session.filePath,
+							contextMode: prepared.actualContextMode,
+							requestedContextMode: prepared.requestedContextMode,
 							mergeMode,
 							requireStructuredResult,
+							parentRuntime,
+							cacheCompatibility: prepared.cacheCompatibility,
+							cacheCompatibilityReasons: prepared.cacheCompatibilityReasons,
+							parentPrefixFingerprint: prepared.parentPrefixFingerprint,
+							preflightError: prepared.preflightError,
 						},
 					);
 				} finally {
-					cleanupTempSubagentSession(runtime);
+					cleanupTempSubagentSession(prepared.session);
 				}
 			};
 
